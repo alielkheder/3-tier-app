@@ -1,0 +1,164 @@
+stages:
+  - build
+  - test
+  - scan
+  - deploy
+
+variables:
+  REGISTRY: registry.gitlab.com/${CI_PROJECT_PATH}
+  IMAGE_BACKEND: ${REGISTRY}/backend
+  IMAGE_FRONTEND: ${REGISTRY}/frontend
+
+# Build Backend Image
+build_backend:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build -t $IMAGE_BACKEND:$CI_COMMIT_SHA ./backend
+    - docker push $IMAGE_BACKEND:$CI_COMMIT_SHA
+    - docker tag $IMAGE_BACKEND:$CI_COMMIT_SHA $IMAGE_BACKEND:latest
+    - docker push $IMAGE_BACKEND:latest
+  only:
+    - main
+    - develop
+
+# Build Frontend Image
+build_frontend:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker build -t $IMAGE_FRONTEND:$CI_COMMIT_SHA ./frontend
+    - docker push $IMAGE_FRONTEND:$CI_COMMIT_SHA
+    - docker tag $IMAGE_FRONTEND:$CI_COMMIT_SHA $IMAGE_FRONTEND:latest
+    - docker push $IMAGE_FRONTEND:latest
+  only:
+    - main
+    - develop
+
+# Test Backend
+test_backend:
+  stage: test
+  image: python:3.10
+  before_script:
+    - pip install -r backend/requirements.txt
+  script:
+    - cd backend
+    - pytest tests/ -v
+  only:
+    - main
+    - develop
+    - merge_requests
+
+# Test Frontend
+test_frontend:
+  stage: test
+  image: node:18
+  before_script:
+    - cd frontend
+    - npm ci
+  script:
+    - npm test -- --watchAll=false --coverage
+  coverage: '/Lines\s*:\s*(\d+\.\d+)%/'
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: frontend/coverage/cobertura-coverage.xml
+  only:
+    - main
+    - develop
+    - merge_requests
+
+# Security Scan Backend
+scan_backend:
+  stage: scan
+  image: aquasec/trivy:latest
+  script:
+    - trivy image --exit-code 0 --severity HIGH,CRITICAL --format table $IMAGE_BACKEND:$CI_COMMIT_SHA
+  allow_failure: true
+  only:
+    - main
+    - develop
+
+# Security Scan Frontend
+scan_frontend:
+  stage: scan
+  image: aquasec/trivy:latest
+  script:
+    - trivy image --exit-code 0 --severity HIGH,CRITICAL --format table $IMAGE_FRONTEND:$CI_COMMIT_SHA
+  allow_failure: true
+  only:
+    - main
+    - develop
+
+# Deploy to Staging
+deploy_staging:
+  stage: deploy
+  image: docker:latest
+  services:
+    - docker:dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker pull $IMAGE_BACKEND:$CI_COMMIT_SHA
+    - docker pull $IMAGE_FRONTEND:$CI_COMMIT_SHA
+    - |
+      # Stop existing containers
+      docker stop my-backend my-frontend || true
+      docker rm my-backend my-frontend || true
+      # Start new containers
+      docker run -d --name my-backend -p 5000:5000 -e DATABASE_URL=sqlite:///tasks.db $IMAGE_BACKEND:$CI_COMMIT_SHA
+      docker run -d --name my-frontend -p 3000:80 $IMAGE_FRONTEND:$CI_COMMIT_SHA
+  environment:
+    name: staging
+    url: http://staging.yourdomain.com
+  only:
+    - develop
+
+# Deploy to Production (Manual)
+deploy_prod:
+  stage: deploy
+  image: docker:latest
+  services:
+    - docker:dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - docker pull $IMAGE_BACKEND:$CI_COMMIT_SHA
+    - docker pull $IMAGE_FRONTEND:$CI_COMMIT_SHA
+    - |
+      # Stop existing containers
+      docker stop my-backend-prod my-frontend-prod || true
+      docker rm my-backend-prod my-frontend-prod || true
+      # Start new containers
+      docker run -d --name my-backend-prod -p 5000:5000 -e DATABASE_URL=sqlite:///tasks.db $IMAGE_BACKEND:$CI_COMMIT_SHA
+      docker run -d --name my-frontend-prod -p 80:80 $IMAGE_FRONTEND:$CI_COMMIT_SHA
+  environment:
+    name: production
+    url: http://yourdomain.com
+  when: manual
+  only:
+    - main
+
+# Slack Notification (placeholder)
+notify_slack:
+  stage: deploy
+  image: curlimages/curl:latest
+  script:
+    - |
+      curl -X POST -H 'Content-type: application/json' \
+        --data "{\"text\":\"Pipeline $CI_JOB_STATUS: $CI_PROJECT_NAME/$CI_COMMIT_REF_NAME\"}" \
+        $SLACK_WEBHOOK_URL
+  when: always
+  allow_failure: true
+  only:
+    - main
+    - develop
